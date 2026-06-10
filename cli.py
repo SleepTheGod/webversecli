@@ -11,26 +11,45 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Optional, Dict, Any, List, Tuple
+from contextlib import contextmanager
+import tempfile
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
 CONFIG_PATH = Path.home() / ".config" / "webversecli" / "config.json"
 BASE_URL = "https://api.webverselabs-pro.com"
 DASHBOARD = "https://dashboard.webverselabs-pro.com"
+REQUEST_TIMEOUT = 30
+MAX_RETRIES = 3
+RETRY_DELAY = 1
 
 # ── Colours ───────────────────────────────────────────────────────────────────
 
-def _c(code, text): return f"\033[{code}m{text}\033[0m"
-def ok(msg):   print(_c("32", f"[+] {msg}"))
-def err(msg):  print(_c("31", f"[-] {msg}"), file=sys.stderr)
-def info(msg): print(_c("36", f"[*] {msg}"))
-def warn(msg): print(_c("33", f"[!] {msg}"))
+def _c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m"
+
+def ok(msg: str) -> None:
+    print(_c("32", f"[+] {msg}"))
+
+def err(msg: str) -> None:
+    print(_c("31", f"[-] {msg}"), file=sys.stderr)
+
+def info(msg: str) -> None:
+    print(_c("36", f"[*] {msg}"))
+
+def warn(msg: str) -> None:
+    print(_c("33", f"[!] {msg}"))
 
 _ANSI_RE = re.compile(r'\033\[[0-9;]*m')
-def _vlen(s): return len(_ANSI_RE.sub('', str(s)))
-def _pad(s, width): return str(s) + ' ' * max(0, width - _vlen(s))
 
-def table(headers, rows):
+def _vlen(s: str) -> int:
+    return len(_ANSI_RE.sub('', str(s)))
+
+def _pad(s: str, width: int) -> str:
+    return str(s) + ' ' * max(0, width - _vlen(s))
+
+def table(headers: List[str], rows: List[List[str]]) -> None:
     if not rows:
         return
     widths = [max(_vlen(r[i]) for r in ([headers] + rows)) for i in range(len(headers))]
@@ -42,14 +61,23 @@ def table(headers, rows):
 
 # ── Config management ─────────────────────────────────────────────────────────
 
-def load_config() -> dict:
+def load_config() -> Dict[str, Any]:
     if CONFIG_PATH.exists():
-        return json.loads(CONFIG_PATH.read_text())
+        try:
+            return json.loads(CONFIG_PATH.read_text())
+        except json.JSONDecodeError:
+            warn("Config file corrupted, using defaults")
+            return {}
     return {}
 
-def save_config(cfg: dict):
+def save_config(cfg: Dict[str, Any]) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+    # Save with secure permissions
+    with tempfile.NamedTemporaryFile(mode='w', dir=CONFIG_PATH.parent, delete=False) as tmp:
+        json.dump(cfg, tmp, indent=2)
+        tmp_path = Path(tmp.name)
+    tmp_path.chmod(0o600)
+    tmp_path.rename(CONFIG_PATH)
 
 def get_token() -> str:
     token = os.environ.get("WEBVERSECLI_TOKEN") or load_config().get("token", "")
@@ -58,11 +86,43 @@ def get_token() -> str:
         sys.exit(1)
     return token
 
-# ── HTTP client ───────────────────────────────────────────────────────────────
+# ── HTTP client with retries ─────────────────────────────────────────────────
 
-def _req(path: str, method: str = "GET", body=None, raw: bool = False, no_auth: bool = False):
+@contextmanager
+def _make_request(req: urllib.request.Request):
+    """Context manager for handling HTTP requests with retries."""
+    for attempt in range(MAX_RETRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+                yield response
+                return
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES - 1:
+                wait_time = RETRY_DELAY * (2 ** attempt)
+                warn(f"HTTP {e.code}, retrying in {wait_time}s...")
+                import time
+                time.sleep(wait_time)
+                continue
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            if attempt < MAX_RETRIES - 1:
+                wait_time = RETRY_DELAY * (2 ** attempt)
+                warn(f"Connection error: {e}, retrying in {wait_time}s...")
+                import time
+                time.sleep(wait_time)
+                continue
+            raise
+
+def _req(path: str, method: str = "GET", body: Optional[Dict] = None, 
+         raw: bool = False, no_auth: bool = False) -> Any:
+    """Make an HTTP request to the API."""
+    # Ensure path starts correctly
+    if not path.startswith('http'):
+        if not path.startswith('/api/') and not path.startswith('/api'):
+            path = f"/api{path}" if path.startswith('/') else f"/api/{path}"
+    
     hdrs = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0",
+        "User-Agent": "WebVerseCLI/1.0",
         "Accept": "application/json",
         "Accept-Encoding": "gzip",
         "Referer": f"{DASHBOARD}/",
@@ -71,70 +131,92 @@ def _req(path: str, method: str = "GET", body=None, raw: bool = False, no_auth: 
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-site",
     }
+    
     if not no_auth:
-        hdrs["Cookie"] = f"token={get_token()}"
-    req = urllib.request.Request(BASE_URL + path, headers=hdrs, method=method)
+        token = get_token()
+        hdrs["Cookie"] = f"token={token}"
+        hdrs["Authorization"] = f"Bearer {token}"  # Add Bearer auth as fallback
+    
+    url = BASE_URL + path if not path.startswith('http') else path
+    req = urllib.request.Request(url, headers=hdrs, method=method)
+    
     if body is not None:
         req.add_header("Content-Type", "application/json")
         req.data = json.dumps(body).encode()
+    
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with _make_request(req) as r:
             data = r.read()
             if r.headers.get("Content-Encoding") == "gzip":
                 data = gzip.decompress(data)
             if raw:
-                return data, r
+                return data
             return json.loads(data) if data else {}
     except urllib.error.HTTPError as e:
-        data = e.read()
+        error_body = ""
         try:
+            data = e.read()
             if e.headers.get("Content-Encoding") == "gzip":
                 data = gzip.decompress(data)
+            try:
+                parsed = json.loads(data)
+                error_body = parsed.get("detail") or parsed.get("message") or str(parsed)
+                if isinstance(error_body, list):
+                    error_body = "; ".join(str(x) for x in error_body)
+            except json.JSONDecodeError:
+                error_body = data.decode(errors="replace")
         except Exception:
-            pass
-        try:
-            parsed = json.loads(data)
-            detail = parsed.get("detail", str(parsed))
-            if isinstance(detail, list):
-                detail = "; ".join(str(x) for x in detail)
-        except Exception:
-            detail = data.decode(errors="replace")
-        err(f"HTTP {e.code}: {detail}")
+            error_body = str(e)
+        
+        err(f"HTTP {e.code}: {error_body}")
         sys.exit(1)
     except Exception as ex:
         err(f"Request failed: {ex}")
         sys.exit(1)
 
-def _get(path): return _req(path)
-def _post(path, body=None): return _req(path, "POST", body)
-def _get_raw(path):
-    data, _ = _req(path, raw=True)
-    return data
+def _get(path: str) -> Any:
+    return _req(path)
+
+def _post(path: str, body: Optional[Dict] = None) -> Any:
+    return _req(path, "POST", body)
+
+def _delete(path: str) -> Any:
+    return _req(path, "DELETE")
+
+def _get_raw(path: str) -> bytes:
+    return _req(path, raw=True)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _read_flag(flag_arg):
+def _read_flag(flag_arg: Optional[str]) -> str:
+    """Read flag from argument, stdin, or prompt."""
     if flag_arg:
         return flag_arg.strip()
     if not sys.stdin.isatty():
         return sys.stdin.read().strip()
     return input("Flag: ").strip()
 
-def _free_badge(is_free):
+def _free_badge(is_free: bool) -> str:
     return _c("32", "free") if is_free else _c("90", "pro")
 
-def _fmt_time(ts):
-    return ts.replace("T", " ").split(".")[0].split("+")[0] if ts else "N/A"
+def _fmt_time(ts: Optional[str]) -> str:
+    if not ts:
+        return "N/A"
+    return ts.replace("T", " ").split(".")[0].split("+")[0]
 
-def _match(text, query):
+def _match(text: str, query: str) -> bool:
     return not query or query.lower() in text.lower()
 
-def _bar(done, total, width=20):
+def _bar(done: int, total: int, width: int = 20) -> str:
     if not total:
         return "[" + " " * width + "] 0%"
     pct = int(done / total * 100)
     filled = int(done / total * width)
     return f"[{'█' * filled}{'░' * (width - filled)}] {pct}%"
+
+def _safe_get(data: Dict, key: str, default: Any = None) -> Any:
+    """Safely get value from dict with fallback."""
+    return data.get(key, default)
 
 # ── Commands: config ──────────────────────────────────────────────────────────
 
@@ -185,7 +267,7 @@ def cmd_config_show(_args):
     token = os.environ.get("WEBVERSECLI_TOKEN") or load_config().get("token", "")
     if token:
         masked = token[:20] + "..." + token[-8:]
-        src = "env $WEBVERSECLI_TOKEN" if os.environ.get("WEBVERSECLI_TOKEN") else CONFIG_PATH
+        src = "env $WEBVERSECLI_TOKEN" if os.environ.get("WEBVERSECLI_TOKEN") else str(CONFIG_PATH)
         info(f"Token : {masked}")
         info(f"Source: {src}")
     else:
@@ -834,12 +916,7 @@ def cmd_leaderboard(args):
     info(f"Leaderboard — {period}")
     table(["Rank", "Username", "XP", "First Bloods", "Streak"], rows)
 
-# ── Commands: vpn ─────────────────────────────────────────────────────────────
-
 # ── Commands: tracks ──────────────────────────────────────────────────────────
-
-def _req_delete(path):
-    return _req(path, method="DELETE")
 
 def cmd_tracks_list(args):
     data = _get("/api/tracks")
@@ -937,7 +1014,7 @@ def cmd_tracks_enroll(args):
         warn(f"Response: {d}")
 
 def cmd_tracks_unenroll(args):
-    d = _req_delete(f"/api/tracks/{args.slug}/enroll")
+    d = _delete(f"/api/tracks/{args.slug}/enroll")
     if not d.get("enrolled"):
         ok(f"Unenrolled from track: {args.slug}")
     else:
@@ -951,7 +1028,7 @@ def cmd_tracks_like(args):
         warn(f"Response: {d}")
 
 def cmd_tracks_unlike(args):
-    d = _req_delete(f"/api/tracks/{args.slug}/like")
+    d = _delete(f"/api/tracks/{args.slug}/like")
     if not d.get("liked"):
         ok(f"Unliked track: {args.slug}  (total likes: {d.get('like_count','')})")
     else:
